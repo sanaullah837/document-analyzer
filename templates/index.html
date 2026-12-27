@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>AI-Powered Technical Document Analyzer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { max-width: 800px; margin: 0 auto; padding: 20px;
+         font-family: Arial, sans-serif; line-height: 1.7;
+         background: #f4f6f8; color: #222; }
+  h2 { text-align: center; color: #0d7a5f; }
+  h3 { color: #0d7a5f; border-bottom: 2px solid #0d7a5f; }
+  input, button { font-size: 16px; margin: 4px 0; }
+  button { background: #0d7a5f; color: white; border: 0;
+           border-radius: 6px; padding: 8px 16px; cursor: pointer; }
+  #result { background: white; padding: 4px 20px; border-radius: 10px; }
+</style>
+<h2>AI-Powered Technical Document Analyzer</h2>
+<input type="file" id="file" accept=".pdf,.txt">
+<button onclick="send()">Analyze</button>
+<p id="status"></p>
+<div id="result" hidden>
+  <h3>Summary</h3>
+  <p id="summary"></p>
+  <h3>Keywords</h3>
+  <p id="keywords"></p>
+  <h3>Questions</h3>
+  <div id="questions"></div>
+</div>
+<h3>History</h3>
+<div id="history"></div>
+<script>
+const el = id => document.getElementById(id);
+const make = (tag, text) => {
+  const e = document.createElement(tag);
+  e.textContent = text;
+  return e;
+};
+function show(j) {
+  if (j.error) { el("status").textContent = j.error; return; }
+  el("result").dir = /[\u0600-\u06FF]/.test(j.summary) ? "rtl" : "ltr";
+  el("summary").textContent = j.summary;
+  el("keywords").textContent = j.keywords.join(", ");
+  el("questions").replaceChildren(...j.questions.map(q => make("p", q)));
+  el("status").textContent = "";
+  el("result").hidden = false;
+}
+async function load(url, options) {
+  el("result").hidden = true;
+  el("status").textContent = "Loading...";
+  try {
+    show(await (await fetch(url, options)).json());
+  } catch {
+    el("status").textContent = "Error, dobara try karein";
+  }
+}
+async function loadHistory() {
+  const list = await (await fetch("/history")).json();
+  el("history").replaceChildren(...list.map(d => {
+    const b = make("button", d.filename);
+    b.onclick = () => load("/documents/" + d.id);
+    const p = document.createElement("p");
+    p.append(b);
+    return p;
+  }));
+}
+async function send() {
+  const file = el("file").files[0];
+  if (!file) return;
+  const data = new FormData();
+  data.append("file", file);
+  await load("/analyze", { method: "POST", body: data });
+  loadHistory();
+}
+loadHistory();
+</script>
