@@ -2,6 +2,7 @@
 <meta charset="utf-8">
 <title>AI-Powered Technical Document Analyzer</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+
 <style>
   body { max-width: 800px; margin: 0 auto; padding: 20px;
          font-family: Arial, sans-serif; line-height: 1.7;
@@ -13,62 +14,276 @@
            border-radius: 6px; padding: 8px 16px; cursor: pointer; }
   #result { background: white; padding: 4px 20px; border-radius: 10px; }
 </style>
+
 <h2>AI-Powered Technical Document Analyzer</h2>
-<input type="file" id="file" accept=".pdf,.txt">
-<button onclick="send()">Analyze</button>
-<p id="status"></p>
-<div id="result" hidden>
-  <h3>Summary</h3>
-  <p id="summary"></p>
-  <h3>Keywords</h3>
-  <p id="keywords"></p>
-  <h3>Questions</h3>
-  <div id="questions"></div>
+
+<!-- Login and Signup -->
+<div id="auth">
+  <h3 id="authTitle">Login</h3>
+
+  <form id="loginForm">
+    <input type="text" id="loginUsername"
+           placeholder="Username" required>
+    <br>
+    <input type="password" id="loginPassword"
+           placeholder="Password" required>
+    <br>
+    <button type="submit">Login</button>
+  </form>
+
+  <form id="signupForm" hidden>
+    <input type="text" id="signupUsername"
+           placeholder="Choose Username" required>
+    <br>
+    <input type="password" id="signupPassword"
+           placeholder="Choose Password (minimum 8 characters)"
+           minlength="8" required>
+    <br>
+    <button type="submit">Signup</button>
+  </form>
+
+  <p id="authStatus"></p>
+
+  <p id="switchText">
+    Don't have an account?
+    <button type="button" id="switchAuth">Signup</button>
+  </p>
 </div>
-<h3>History</h3>
-<div id="history"></div>
+
+<!-- Document Analyzer -->
+<div id="app" hidden>
+
+  <p>
+    Welcome, <strong id="username"></strong>
+    <button id="logout">Logout</button>
+  </p>
+
+  <input type="file" id="file" accept=".pdf,.txt">
+  <button onclick="send()">Analyze</button>
+
+  <p id="status"></p>
+
+  <div id="result" hidden>
+    <h3>Summary</h3>
+    <p id="summary"></p>
+
+    <h3>Keywords</h3>
+    <p id="keywords"></p>
+
+    <h3>Questions</h3>
+    <div id="questions"></div>
+  </div>
+
+  <h3>History</h3>
+  <div id="history"></div>
+
+</div>
+
 <script>
 const el = id => document.getElementById(id);
+
 const make = (tag, text) => {
   const e = document.createElement(tag);
   e.textContent = text;
   return e;
 };
+
+// Switch between Login and Signup
+el("switchAuth").onclick = () => {
+  const signup = el("signupForm").hidden;
+
+  el("signupForm").hidden = !signup;
+  el("loginForm").hidden = signup;
+
+  el("authTitle").textContent = signup ? "Signup" : "Login";
+  el("switchText").firstChild.textContent =
+    signup ? "Already have an account? " : "Don't have an account? ";
+
+  el("switchAuth").textContent = signup ? "Login" : "Signup";
+  el("authStatus").textContent = "";
+};
+
+// Show logged-in user
+function setAuthenticated(name) {
+  el("auth").hidden = true;
+  el("app").hidden = false;
+  el("username").textContent = name;
+  el("authStatus").textContent = "";
+  loadHistory();
+}
+
+// Login
+el("loginForm").onsubmit = async (e) => {
+  e.preventDefault();
+
+  try {
+    const res = await fetch("/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: el("loginUsername").value,
+        password: el("loginPassword").value
+      })
+    });
+
+    const j = await res.json();
+
+    if (!res.ok) {
+      el("authStatus").textContent = j.error || "Login failed";
+      return;
+    }
+
+    setAuthenticated(j.username);
+
+  } catch {
+    el("authStatus").textContent = "Connection error";
+  }
+};
+
+// Signup
+el("signupForm").onsubmit = async (e) => {
+  e.preventDefault();
+
+  try {
+    const res = await fetch("/signup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: el("signupUsername").value,
+        password: el("signupPassword").value
+      })
+    });
+
+    const j = await res.json();
+
+    if (!res.ok) {
+      el("authStatus").textContent = j.error || "Signup failed";
+      return;
+    }
+
+    setAuthenticated(j.username);
+
+  } catch {
+    el("authStatus").textContent = "Connection error";
+  }
+};
+
+// Logout
+el("logout").onclick = async () => {
+  try {
+    await fetch("/logout", { method: "POST" });
+
+    el("app").hidden = true;
+    el("auth").hidden = false;
+    el("loginForm").reset();
+    el("signupForm").reset();
+    el("authStatus").textContent = "You have logged out.";
+
+    el("result").hidden = true;
+    el("history").replaceChildren();
+
+  } catch {
+    el("status").textContent = "Logout failed";
+  }
+};
+
+// Display analysis result
 function show(j) {
-  if (j.error) { el("status").textContent = j.error; return; }
-  el("result").dir = /[\u0600-\u06FF]/.test(j.summary) ? "rtl" : "ltr";
+  if (j.error) {
+    el("status").textContent = j.error;
+    return;
+  }
+
+  el("result").dir =
+    /[\u0600-\u06FF]/.test(j.summary) ? "rtl" : "ltr";
+
   el("summary").textContent = j.summary;
   el("keywords").textContent = j.keywords.join(", ");
-  el("questions").replaceChildren(...j.questions.map(q => make("p", q)));
+
+  el("questions").replaceChildren(
+    ...j.questions.map(q => make("p", q))
+  );
+
   el("status").textContent = "";
   el("result").hidden = false;
 }
+
+// Load analysis
 async function load(url, options) {
   el("result").hidden = true;
   el("status").textContent = "Loading...";
+
   try {
-    show(await (await fetch(url, options)).json());
+    const res = await fetch(url, options);
+    show(await res.json());
   } catch {
     el("status").textContent = "Error, dobara try karein";
   }
 }
+
+// Load private history
 async function loadHistory() {
-  const list = await (await fetch("/history")).json();
-  el("history").replaceChildren(...list.map(d => {
-    const b = make("button", d.filename);
-    b.onclick = () => load("/documents/" + d.id);
-    const p = document.createElement("p");
-    p.append(b);
-    return p;
-  }));
+  try {
+    const res = await fetch("/history");
+
+    if (!res.ok) return;
+
+    const list = await res.json();
+
+    el("history").replaceChildren(
+      ...list.map(d => {
+        const b = make("button", d.filename);
+        b.onclick = () => load("/documents/" + d.id);
+
+        const p = document.createElement("p");
+        p.append(b);
+        return p;
+      })
+    );
+
+  } catch {
+    el("status").textContent = "History load nahi hui";
+  }
 }
+
+// Analyze document
 async function send() {
   const file = el("file").files[0];
-  if (!file) return;
+
+  if (!file) {
+    el("status").textContent = "Please select a file";
+    return;
+  }
+
   const data = new FormData();
   data.append("file", file);
-  await load("/analyze", { method: "POST", body: data });
+
+  await load("/analyze", {
+    method: "POST",
+    body: data
+  });
+
   loadHistory();
 }
-loadHistory();
+
+// Check existing login session
+async function checkSession() {
+  try {
+    const res = await fetch("/me");
+
+    if (res.ok) {
+      const user = await res.json();
+      setAuthenticated(user.username);
+    } else {
+      el("auth").hidden = false;
+      el("app").hidden = true;
+    }
+
+  } catch {
+    el("authStatus").textContent = "Connection error";
+  }
+}
+
+checkSession();
+
 </script>
