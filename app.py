@@ -5,6 +5,7 @@ from functools import wraps
 
 import psycopg2
 from flask import Flask, request, jsonify, render_template, session
+from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash, check_password_hash
 from pypdf import PdfReader
 from google import genai
@@ -21,6 +22,8 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = (
     os.environ.get("SESSION_COOKIE_SECURE", "false").lower() == "true"
 )
+
+MAX_CHARS = 200_000  # limit for very long documents
 
 
 @contextmanager
@@ -71,6 +74,20 @@ with db() as cur:
     """)
 
 
+# Errors: always return JSON
+@app.errorhandler(413)
+def too_large(e):
+    return jsonify(error="File is too large (maximum 4 MB)."), 413
+
+
+@app.errorhandler(Exception)
+def server_error(e):
+    if isinstance(e, HTTPException):
+        return e
+    app.logger.exception(e)
+    return jsonify(error="Server error. Please try again."), 500
+
+
 # Login protection
 def login_required(func):
     @wraps(func)
@@ -81,30 +98,36 @@ def login_required(func):
     return wrapper
 
 
-# Home
+def read_credentials():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    username = str(data.get("username", "")).strip().lower()
+    password = str(data.get("password", ""))
+    return username, password
+
+
+def start_session(user_id, username):
+    session.clear()
+    session["user_id"] = user_id
+    session["username"] = username
+
+
 @app.get("/")
 def home():
     return render_template("index.html")
 
 
-# Signup
 @app.post("/signup")
 def signup():
-    data = request.get_json(silent=True) or {}
-
-    username = data.get("username", "").strip().lower()
-    password = data.get("password", "")
+    username, password = read_credentials()
 
     if not username or not password:
         return jsonify(error="Username and password required"), 400
-
     if len(username) < 3:
         return jsonify(error="Username must be at least 3 characters"), 400
-
     if len(password) < 8:
         return jsonify(error="Password must be at least 8 characters"), 400
-
-    hashed_password = generate_password_hash(password)
 
     with db() as cur:
         cur.execute("""
@@ -112,30 +135,19 @@ def signup():
             VALUES (%s, %s)
             ON CONFLICT (username) DO NOTHING
             RETURNING id
-        """, (username, hashed_password))
-
+        """, (username, generate_password_hash(password)))
         user = cur.fetchone()
 
     if not user:
         return jsonify(error="Username already exists"), 409
 
-    session.clear()
-    session["user_id"] = user[0]
-    session["username"] = username
-
-    return jsonify(
-        message="Signup successful",
-        username=username
-    ), 201
+    start_session(user[0], username)
+    return jsonify(message="Signup successful", username=username), 201
 
 
-# Login
 @app.post("/login")
 def login():
-    data = request.get_json(silent=True) or {}
-
-    username = data.get("username", "").strip().lower()
-    password = data.get("password", "")
+    username, password = read_credentials()
 
     if not username or not password:
         return jsonify(error="Username and password required"), 400
@@ -143,34 +155,22 @@ def login():
     with db() as cur:
         cur.execute(
             "SELECT id, password FROM users WHERE username = %s",
-            (username,)
-        )
+            (username,))
         user = cur.fetchone()
 
     if not user or not check_password_hash(user[1], password):
         return jsonify(error="Invalid username or password"), 401
 
-    session.clear()
-    session["user_id"] = user[0]
-    session["username"] = username
-
-    return jsonify(
-        message="Login successful",
-        username=username
-    )
+    start_session(user[0], username)
+    return jsonify(message="Login successful", username=username)
 
 
-# Current logged-in user
 @app.get("/me")
 @login_required
 def current_user():
-    return jsonify(
-        user_id=session["user_id"],
-        username=session["username"]
-    )
+    return jsonify(user_id=session["user_id"], username=session["username"])
 
 
-# Logout
 @app.post("/logout")
 @login_required
 def logout():
@@ -178,31 +178,50 @@ def logout():
     return jsonify(message="Logout successful")
 
 
-# Analyze document
-@app.post("/analyze")
-@login_required
-def analyze():
-    f = request.files.get("file")
-    name = f.filename.lower() if f else ""
+def extract_text(f):
+    """Returns (text, error)"""
+    name = f.filename.lower()
 
     if name.endswith(".pdf"):
-        text = "\n".join(
-            p.extract_text() or ""
-            for p in PdfReader(f).pages
-        )
+        try:
+            reader = PdfReader(f)
+            if reader.is_encrypted:
+                return None, "This PDF is password protected."
+            text = "\n".join(p.extract_text() or "" for p in reader.pages)
+        except Exception as e:
+            print(e)
+            return None, "This PDF is damaged or cannot be read."
     elif name.endswith(".txt"):
-        text = f.read().decode("utf-8", errors="ignore")
+        raw = f.read()
+        if b"\x00" in raw:
+            return None, "This is not a real text file."
+        text = raw.decode("utf-8", errors="ignore")
     else:
-        return jsonify(error="Sirf PDF ya TXT"), 400
+        return None, "Only PDF or TXT files are allowed."
 
     text = text.replace("\x00", "")
 
     if not text.strip():
-        return jsonify(error="Text nahi mila"), 400
+        return None, "No text found (empty or scanned file)."
+    if len(text) > MAX_CHARS:
+        return None, "Document is too long. Please upload a shorter document."
 
-    client = genai.Client()
+    return text, None
+
+
+@app.post("/analyze")
+@login_required
+def analyze():
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify(error="Please select a file first."), 400
+
+    text, error = extract_text(f)
+    if error:
+        return jsonify(error=error), 400
 
     try:
+        client = genai.Client()
         res = client.models.generate_content(
             model=os.environ["GEMINI_MODEL"],
             contents=(
@@ -214,112 +233,67 @@ def analyze():
             ),
             config={"response_mime_type": "application/json"},
         )
-
         data = json.loads(res.text)
-
+        summary = str(data["summary"])
+        keywords = [str(k) for k in data["keywords"]]
+        questions = [str(q) for q in data["questions"]]
     except Exception as e:
         print(e)
-        return jsonify(error="AI busy hai, dobara try karein"), 503
+        return jsonify(error="The AI service is busy. Please try again."), 503
 
     with db() as cur:
         cur.execute(
-            """
-            INSERT INTO documents
-            (filename, content, summary, user_id)
-            VALUES (%s, %s, %s, %s)
-            RETURNING id
-            """,
-            (f.filename, text, data["summary"], session["user_id"])
-        )
-
+            """INSERT INTO documents (filename, content, summary, user_id)
+               VALUES (%s, %s, %s, %s) RETURNING id""",
+            (f.filename, text, summary, session["user_id"]))
         doc_id = cur.fetchone()[0]
 
-        for term in data["keywords"]:
+        for term in keywords:
             cur.execute(
-                """
-                INSERT INTO keywords (document_id, term)
-                VALUES (%s, %s)
-                """,
-                (doc_id, term)
-            )
-
-        for q in data["questions"]:
+                "INSERT INTO keywords (document_id, term) VALUES (%s, %s)",
+                (doc_id, term))
+        for q in questions:
             cur.execute(
-                """
-                INSERT INTO questions (document_id, question)
-                VALUES (%s, %s)
-                """,
-                (doc_id, q)
-            )
+                "INSERT INTO questions (document_id, question) VALUES (%s, %s)",
+                (doc_id, q))
 
-    return jsonify(data)
+    return jsonify(summary=summary, keywords=keywords, questions=questions)
 
 
-# Private history
 @app.get("/history")
 @login_required
 def history():
     with db() as cur:
         cur.execute(
-            """
-            SELECT id, filename
-            FROM documents
-            WHERE user_id = %s
-            ORDER BY id DESC
-            """,
-            (session["user_id"],)
-        )
-
-        return jsonify([
-            {"id": i, "filename": n}
-            for i, n in cur.fetchall()
-        ])
+            """SELECT id, filename FROM documents
+               WHERE user_id = %s ORDER BY id DESC""",
+            (session["user_id"],))
+        return jsonify([{"id": i, "filename": n} for i, n in cur.fetchall()])
 
 
-# Private document details
 @app.get("/documents/<int:doc_id>")
 @login_required
 def document(doc_id):
     with db() as cur:
         cur.execute(
-            """
-            SELECT summary
-            FROM documents
-            WHERE id = %s AND user_id = %s
-            """,
-            (doc_id, session["user_id"])
-        )
-
+            "SELECT summary FROM documents WHERE id = %s AND user_id = %s",
+            (doc_id, session["user_id"]))
         row = cur.fetchone()
 
         if not row:
-            return jsonify(error="Document nahi mila"), 404
+            return jsonify(error="Document not found"), 404
 
         cur.execute(
-            """
-            SELECT term FROM keywords
-            WHERE document_id = %s
-            ORDER BY id
-            """,
-            (doc_id,)
-        )
+            "SELECT term FROM keywords WHERE document_id = %s ORDER BY id",
+            (doc_id,))
         terms = [r[0] for r in cur.fetchall()]
 
         cur.execute(
-            """
-            SELECT question FROM questions
-            WHERE document_id = %s
-            ORDER BY id
-            """,
-            (doc_id,)
-        )
+            "SELECT question FROM questions WHERE document_id = %s ORDER BY id",
+            (doc_id,))
         questions = [r[0] for r in cur.fetchall()]
 
-    return jsonify(
-        summary=row[0],
-        keywords=terms,
-        questions=questions
-    )
+    return jsonify(summary=row[0], keywords=terms, questions=questions)
 
 
 if __name__ == "__main__":
